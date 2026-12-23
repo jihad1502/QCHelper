@@ -379,7 +379,8 @@ object ScreenParser {
         val parts = mutableListOf<String>()
         fun walk(node: AccessibilityNodeInfo, depth: Int) {
             if (depth > 24 || parts.size >= 80) return
-            val t = node.text?.toString()?.trim()
+            val t = node.contentDescription?.toString()?.trim()?.ifEmpty { null }
+            ?: node.text?.toString()?.trim()
             if (!t.isNullOrEmpty()) parts.add(t)
             for (i in 0 until node.childCount) {
                 val child = node.getChild(i) ?: continue

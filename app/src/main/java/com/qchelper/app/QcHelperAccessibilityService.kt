@@ -6,6 +6,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Path
+import android.graphics.Rect
 import android.os.Handler
 import android.os.Looper
 import android.view.accessibility.AccessibilityEvent
@@ -15,6 +16,18 @@ import android.widget.Toast
 import java.lang.ref.WeakReference
 
 class QcHelperAccessibilityService : AccessibilityService(), OverlayCallbacks {
+
+    companion object {
+        private const val SCAN_MAX_STEPS = 400
+        private const val SCAN_UNCHANGED_LIMIT = 5
+        private const val SCAN_SETTLE_DELAY_MS = 750L
+
+        private const val JUMP_MAX_STEPS = 450
+        private const val JUMP_DEAD_END_LIMIT = 4
+        private const val JUMP_SETTLE_DELAY_MS = 650L
+
+        private const val SWIPE_DURATION_MS = 460L
+    }
 
     private lateinit var overlay: OverlayManager
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -73,15 +86,24 @@ class QcHelperAccessibilityService : AccessibilityService(), OverlayCallbacks {
             null
         }
         if (!winList.isNullOrEmpty()) {
-            val preferred = winList
-                .filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
-                .firstOrNull { win ->
-                    val r = win.root
-                    val pkg = r?.packageName?.toString()
-                    pkg != null && pkg != packageName && !isIgnoredPackage(pkg)
-                }
+            val appWindows = winList.filter { win ->
+                win.type == AccessibilityWindowInfo.TYPE_APPLICATION &&
+                    win.root?.packageName?.toString()?.let { pkg ->
+                        pkg != packageName && !isIgnoredPackage(pkg)
+                    } == true
+            }
+            val preferred = appWindows.firstOrNull { win ->
+                win.isActive || win.isFocused
+            } ?: appWindows.firstOrNull { win ->
+                win.root?.packageName?.toString() == lastTargetPackage
+            } ?: appWindows.firstOrNull()
+
             val prefRoot = preferred?.root
             if (prefRoot != null) {
+                try {
+                    prefRoot.refresh()
+                } catch (_: Exception) {
+                }
                 lastTargetPackage = prefRoot.packageName?.toString()
                 return prefRoot
             }
@@ -91,6 +113,10 @@ class QcHelperAccessibilityService : AccessibilityService(), OverlayCallbacks {
         if (active != null) {
             val pkg = active.packageName?.toString()
             if (pkg != null && pkg != packageName && !isIgnoredPackage(pkg)) {
+                try {
+                    active.refresh()
+                } catch (_: Exception) {
+                }
                 lastTargetPackage = pkg
                 return active
             }
@@ -144,8 +170,9 @@ class QcHelperAccessibilityService : AccessibilityService(), OverlayCallbacks {
 
     override fun onCancelRunningJob() {
         cancelRunningJob()
+        refreshOverlayList()
         overlay.setJobRunning(false)
-        overlay.setPanelMessage("Proses dihentikan.")
+        overlay.setPanelMessage("Proses dihentikan. Terkumpul ${collectedItems.size} item.")
         overlay.expandPanel()
     }
 
@@ -160,6 +187,7 @@ class QcHelperAccessibilityService : AccessibilityService(), OverlayCallbacks {
             return
         }
         val jobId = ++activeJobId
+        overlay.collapsePanel()
         overlay.setJobRunning(true, "Stop")
         overlay.setPanelMessage("Memindai otomatis ke bawah...")
 
@@ -169,9 +197,10 @@ class QcHelperAccessibilityService : AccessibilityService(), OverlayCallbacks {
         runScanStep(
             jobId = jobId,
             step = 0,
-            maxSteps = 40,
+            maxSteps = SCAN_MAX_STEPS,
             unchangedCount = 0,
-            lastFingerprint = ScreenParser.screenFingerprint(root)
+            lastFingerprint = ScreenParser.screenFingerprint(root),
+            preferSwipe = false
         )
     }
 
@@ -180,11 +209,12 @@ class QcHelperAccessibilityService : AccessibilityService(), OverlayCallbacks {
         step: Int,
         maxSteps: Int,
         unchangedCount: Int,
-        lastFingerprint: String
+        lastFingerprint: String,
+        preferSwipe: Boolean
     ) {
         if (jobId != activeJobId) return
         if (step >= maxSteps) {
-            finishScan("Batas scan tercapai. Terkumpul ${collectedItems.size} item.")
+            finishScan("Batas scan tercapai ($maxSteps langkah). Terkumpul ${collectedItems.size} item.")
             return
         }
 
@@ -194,49 +224,62 @@ class QcHelperAccessibilityService : AccessibilityService(), OverlayCallbacks {
             return
         }
 
-        overlay.setBubbleStatusText("Scan ${collectedItems.size}")
+        val statusText = if (unchangedCount == 0) {
+            "Scan ${collectedItems.size}"
+        } else {
+            "Cek $unchangedCount/$SCAN_UNCHANGED_LIMIT (${collectedItems.size})"
+        }
+        overlay.setBubbleStatusText(statusText)
 
-        performScroll(
+        val delayAfter = if (unchangedCount == 0) {
+            SCAN_SETTLE_DELAY_MS
+        } else {
+            900L + (unchangedCount * 300L)
+        }
+
+        performScrollOrSwipe(
             root = root,
             forward = true,
-            onDone = {
-                mainHandler.postDelayed({
-                    if (jobId != activeJobId) return@postDelayed
-                    val afterRoot = getTargetRoot()
-                    if (afterRoot == null) {
-                        finishScan("Scan selesai (${collectedItems.size} item).")
-                        return@postDelayed
-                    }
-                    captureCurrentScreen(afterRoot)
-                    val newFp = ScreenParser.screenFingerprint(afterRoot)
-                    if (newFp == lastFingerprint) {
-                        val nextUnchanged = unchangedCount + 1
-                        if (nextUnchanged >= 2) {
-                            finishScan("Scan selesai! Total ${collectedItems.size} item (${collectedItems.values.count { it.isEmptyRack }} kosong).")
-                        } else {
-                            performSwipeGesture(forward = true) {
-                                mainHandler.postDelayed({
-                                    if (jobId != activeJobId) return@postDelayed
-                                    val retryRoot = getTargetRoot() ?: run {
-                                        finishScan("Scan selesai (${collectedItems.size} item).")
-                                        return@postDelayed
-                                    }
-                                    captureCurrentScreen(retryRoot)
-                                    val retryFp = ScreenParser.screenFingerprint(retryRoot)
-                                    if (retryFp == lastFingerprint) {
-                                        finishScan("Scan selesai (ujung daftar). Total ${collectedItems.size} item.")
-                                    } else {
-                                        runScanStep(jobId, step + 1, maxSteps, 0, retryFp)
-                                    }
-                                }, 600L)
-                            }
-                        }
+            preferSwipe = preferSwipe
+        ) { usedSwipe ->
+            mainHandler.postDelayed({
+                if (jobId != activeJobId) return@postDelayed
+                val afterRoot = getTargetRoot()
+                if (afterRoot == null) {
+                    finishScan("Scan selesai (${collectedItems.size} item).")
+                    return@postDelayed
+                }
+
+                val newlyAdded = captureCurrentScreen(afterRoot)
+                val newFp = ScreenParser.screenFingerprint(afterRoot)
+
+                if (newFp != lastFingerprint || newlyAdded > 0) {
+                    runScanStep(
+                        jobId = jobId,
+                        step = step + 1,
+                        maxSteps = maxSteps,
+                        unchangedCount = 0,
+                        lastFingerprint = newFp,
+                        preferSwipe = usedSwipe
+                    )
+                } else {
+                    val nextUnchanged = unchangedCount + 1
+                    if (nextUnchanged >= SCAN_UNCHANGED_LIMIT) {
+                        val emptyCount = collectedItems.values.count { it.isEmptyRack }
+                        finishScan("Scan selesai! Total ${collectedItems.size} item ($emptyCount kosong).")
                     } else {
-                        runScanStep(jobId, step + 1, maxSteps, 0, newFp)
+                        runScanStep(
+                            jobId = jobId,
+                            step = step + 1,
+                            maxSteps = maxSteps,
+                            unchangedCount = nextUnchanged,
+                            lastFingerprint = lastFingerprint,
+                            preferSwipe = true
+                        )
                     }
-                }, 600L)
-            }
-        )
+                }
+            }, delayAfter)
+        }
     }
 
     private fun finishScan(message: String) {
@@ -254,10 +297,10 @@ class QcHelperAccessibilityService : AccessibilityService(), OverlayCallbacks {
             return
         }
 
-        val nowHit = findMatchingCardOnScreen(root, item)
+        val nowHit = findMatchingBoundsOnScreen(root, item)
         if (nowHit != null) {
             overlay.collapsePanel()
-            overlay.showHighlight(nowHit.bounds)
+            overlay.showHighlight(nowHit)
             toast("Ketemu: ${item.productName}")
             return
         }
@@ -267,10 +310,12 @@ class QcHelperAccessibilityService : AccessibilityService(), OverlayCallbacks {
         val initialForward = when {
             visibleOrderIndices.isEmpty() -> true
             item.scanOrderIndex < visibleOrderIndices.min() -> false
+            item.scanOrderIndex > visibleOrderIndices.max() -> true
             else -> true
         }
 
         val jobId = ++activeJobId
+        overlay.collapsePanel()
         overlay.setJobRunning(true, "Batal")
         toast("Mencari: ${item.productName}...")
 
@@ -280,9 +325,10 @@ class QcHelperAccessibilityService : AccessibilityService(), OverlayCallbacks {
             forward = initialForward,
             reversedOnce = false,
             step = 0,
-            maxSteps = 35,
+            maxSteps = JUMP_MAX_STEPS,
             unchangedCount = 0,
-            lastFingerprint = ScreenParser.screenFingerprint(root)
+            lastFingerprint = ScreenParser.screenFingerprint(root),
+            preferSwipe = false
         )
     }
 
@@ -294,7 +340,8 @@ class QcHelperAccessibilityService : AccessibilityService(), OverlayCallbacks {
         step: Int,
         maxSteps: Int,
         unchangedCount: Int,
-        lastFingerprint: String
+        lastFingerprint: String,
+        preferSwipe: Boolean
     ) {
         if (jobId != activeJobId) return
         if (step >= maxSteps) {
@@ -312,65 +359,80 @@ class QcHelperAccessibilityService : AccessibilityService(), OverlayCallbacks {
             return
         }
 
-        val hit = findMatchingCardOnScreen(root, target)
-        if (hit != null) {
-            overlay.setJobRunning(false)
-            overlay.showHighlight(hit.bounds)
-            toast("Ditemukan: ${target.rackAfterFfl ?: "KOSONG"} - ${target.productName}")
-            return
+        val arrow = if (forward) "↓" else "↑"
+        overlay.setBubbleStatusText("Cari $arrow #${step + 1}")
+
+        val delayAfter = if (unchangedCount == 0) {
+            JUMP_SETTLE_DELAY_MS
+        } else {
+            800L + (unchangedCount * 300L)
         }
 
-        performScroll(
+        performScrollOrSwipe(
             root = root,
             forward = forward,
-            onDone = {
-                mainHandler.postDelayed({
-                    if (jobId != activeJobId) return@postDelayed
-                    val afterRoot = getTargetRoot()
-                    if (afterRoot == null) {
-                        overlay.setJobRunning(false)
-                        overlay.expandPanel()
-                        return@postDelayed
-                    }
-                    val found = findMatchingCardOnScreen(afterRoot, target)
-                    if (found != null) {
-                        overlay.setJobRunning(false)
-                        overlay.showHighlight(found.bounds)
-                        toast("Ditemukan: ${target.rackAfterFfl ?: "KOSONG"} - ${target.productName}")
-                        return@postDelayed
-                    }
+            preferSwipe = preferSwipe
+        ) { usedSwipe ->
+            mainHandler.postDelayed({
+                if (jobId != activeJobId) return@postDelayed
+                val afterRoot = getTargetRoot()
+                if (afterRoot == null) {
+                    overlay.setJobRunning(false)
+                    overlay.expandPanel()
+                    return@postDelayed
+                }
 
-                    val newFp = ScreenParser.screenFingerprint(afterRoot)
-                    if (newFp == lastFingerprint) {
-                        if (unchangedCount == 0) {
-                            performSwipeGesture(forward = forward) {
-                                mainHandler.postDelayed({
-                                    if (jobId != activeJobId) return@postDelayed
-                                    val r2 = getTargetRoot() ?: return@postDelayed
-                                    val f2 = findMatchingCardOnScreen(r2, target)
-                                    if (f2 != null) {
-                                        overlay.setJobRunning(false)
-                                        overlay.showHighlight(f2.bounds)
-                                        toast("Ditemukan: ${target.rackAfterFfl ?: "KOSONG"} - ${target.productName}")
-                                        return@postDelayed
-                                    }
-                                    val fp2 = ScreenParser.screenFingerprint(r2)
-                                    if (fp2 == lastFingerprint) {
-                                        handleDeadEnd(jobId, target, forward, reversedOnce, step, maxSteps, fp2)
-                                    } else {
-                                        runJumpStep(jobId, target, forward, reversedOnce, step + 1, maxSteps, 0, fp2)
-                                    }
-                                }, 550L)
-                            }
-                        } else {
-                            handleDeadEnd(jobId, target, forward, reversedOnce, step, maxSteps, newFp)
-                        }
+                val found = findMatchingBoundsOnScreen(afterRoot, target)
+                if (found != null) {
+                    overlay.setJobRunning(false)
+                    overlay.collapsePanel()
+                    overlay.showHighlight(found)
+                    toast("Ditemukan: ${target.rackAfterFfl ?: "KOSONG"} - ${target.productName}")
+                    return@postDelayed
+                }
+
+                val newFp = ScreenParser.screenFingerprint(afterRoot)
+                if (newFp != lastFingerprint) {
+                    runJumpStep(
+                        jobId = jobId,
+                        target = target,
+                        forward = forward,
+                        reversedOnce = reversedOnce,
+                        step = step + 1,
+                        maxSteps = maxSteps,
+                        unchangedCount = 0,
+                        lastFingerprint = newFp,
+                        preferSwipe = usedSwipe
+                    )
+                } else {
+                    val nextUnchanged = unchangedCount + 1
+                    if (nextUnchanged >= JUMP_DEAD_END_LIMIT) {
+                        handleDeadEnd(
+                            jobId = jobId,
+                            target = target,
+                            currentForward = forward,
+                            reversedOnce = reversedOnce,
+                            step = step,
+                            maxSteps = maxSteps,
+                            fingerprint = newFp,
+                            preferSwipe = true
+                        )
                     } else {
-                        runJumpStep(jobId, target, forward, reversedOnce, step + 1, maxSteps, 0, newFp)
+                        runJumpStep(
+                            jobId = jobId,
+                            target = target,
+                            forward = forward,
+                            reversedOnce = reversedOnce,
+                            step = step + 1,
+                            maxSteps = maxSteps,
+                            unchangedCount = nextUnchanged,
+                            lastFingerprint = lastFingerprint,
+                            preferSwipe = true
+                        )
                     }
-                }, 520L)
-            }
-        )
+                }
+            }, delayAfter)
+        }
     }
 
     private fun handleDeadEnd(
@@ -380,7 +442,8 @@ class QcHelperAccessibilityService : AccessibilityService(), OverlayCallbacks {
         reversedOnce: Boolean,
         step: Int,
         maxSteps: Int,
-        fingerprint: String
+        fingerprint: String,
+        preferSwipe: Boolean
     ) {
         if (!reversedOnce) {
             runJumpStep(
@@ -391,7 +454,8 @@ class QcHelperAccessibilityService : AccessibilityService(), OverlayCallbacks {
                 step = step + 1,
                 maxSteps = maxSteps,
                 unchangedCount = 0,
-                lastFingerprint = fingerprint
+                lastFingerprint = fingerprint,
+                preferSwipe = preferSwipe
             )
         } else {
             overlay.setJobRunning(false)
@@ -401,13 +465,76 @@ class QcHelperAccessibilityService : AccessibilityService(), OverlayCallbacks {
         }
     }
 
-    private fun findMatchingCardOnScreen(root: AccessibilityNodeInfo, target: QcItem): ParsedCardOnScreen? {
+    private fun findMatchingBoundsOnScreen(root: AccessibilityNodeInfo, target: QcItem): Rect? {
         val visible = ScreenParser.extractVisibleCards(root)
-        return visible.firstOrNull { card ->
-            card.item.key == target.key ||
-                (!target.ticketId.isNullOrBlank() && card.item.ticketId == target.ticketId) ||
-                card.item.productName.equals(target.productName, ignoreCase = true)
+        val targetTicket = target.ticketId?.trim().orEmpty()
+
+        val byKey = visible.firstOrNull { it.item.key == target.key }
+        if (byKey != null) return byKey.bounds
+
+        if (targetTicket.isNotEmpty()) {
+            val byTicket = visible.firstOrNull {
+                it.item.ticketId?.trim() == targetTicket
+            }
+            if (byTicket != null) return byTicket.bounds
+
+            val byRawNode = findCardBoundsByTicketId(root, targetTicket)
+            if (byRawNode != null) return byRawNode
         }
+
+        val targetName = target.productName.trim()
+        if (targetName.isNotEmpty()) {
+            val byName = visible.firstOrNull { card ->
+                val cardTicket = card.item.ticketId?.trim().orEmpty()
+                val ticketCompatible = targetTicket.isEmpty() || cardTicket.isEmpty() || cardTicket == targetTicket
+                ticketCompatible && card.item.productName.trim().equals(targetName, ignoreCase = true)
+            }
+            if (byName != null) return byName.bounds
+        }
+
+        return null
+    }
+
+    private fun findCardBoundsByTicketId(root: AccessibilityNodeInfo, ticketId: String): Rect? {
+        val matches = try {
+            root.findAccessibilityNodeInfosByText(ticketId)
+        } catch (_: Exception) {
+            null
+        } ?: return null
+
+        val dm = resources.displayMetrics
+        val minCardWidth = (dm.widthPixels * 0.6f).toInt()
+        val minCardHeight = (dm.heightPixels * 0.08f).toInt()
+        val maxCardHeight = (dm.heightPixels * 0.40f).toInt()
+
+        for (node in matches) {
+            val text = node.text?.toString().orEmpty()
+            val desc = node.contentDescription?.toString().orEmpty()
+            if (!text.contains(ticketId) && !desc.contains(ticketId)) continue
+
+            val fallbackRect = Rect()
+            node.getBoundsInScreen(fallbackRect)
+
+            var current: AccessibilityNodeInfo? = node.parent
+            var depth = 0
+            while (current != null && depth < 5) {
+                val candidate = Rect()
+                current.getBoundsInScreen(candidate)
+                if (candidate.width() >= minCardWidth &&
+                    candidate.height() in minCardHeight..maxCardHeight &&
+                    candidate.bottom > 0 && candidate.top < dm.heightPixels
+                ) {
+                    return candidate
+                }
+                current = current.parent
+                depth++
+            }
+
+            if (!fallbackRect.isEmpty && fallbackRect.bottom > 0 && fallbackRect.top < dm.heightPixels) {
+                return fallbackRect
+            }
+        }
+        return null
     }
 
     private fun captureCurrentScreen(root: AccessibilityNodeInfo): Int {
@@ -453,37 +580,41 @@ class QcHelperAccessibilityService : AccessibilityService(), OverlayCallbacks {
         overlay.updateItems(sorted)
     }
 
-    private fun performScroll(
+    private fun performScrollOrSwipe(
         root: AccessibilityNodeInfo,
         forward: Boolean,
-        onDone: () -> Unit
+        preferSwipe: Boolean,
+        onDone: (usedSwipe: Boolean) -> Unit
     ) {
-        val scrollable = ScreenParser.findScrollableNode(root)
-        val action = if (forward) {
-            AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
-        } else {
-            AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+        if (!preferSwipe) {
+            val scrollable = ScreenParser.findScrollableNode(root)
+            val action = if (forward) {
+                AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+            } else {
+                AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+            }
+            if (scrollable?.performAction(action) == true) {
+                onDone(false)
+                return
+            }
         }
-        val ok = scrollable?.performAction(action) == true
-        if (ok) {
-            onDone()
-        } else {
-            performSwipeGesture(forward = forward, onDone = onDone)
+        performSwipeGesture(forward = forward) {
+            onDone(true)
         }
     }
 
     private fun performSwipeGesture(forward: Boolean, onDone: () -> Unit) {
         val dm = resources.displayMetrics
         val cx = dm.widthPixels * 0.5f
-        val startY = if (forward) dm.heightPixels * 0.76f else dm.heightPixels * 0.30f
-        val endY = if (forward) dm.heightPixels * 0.28f else dm.heightPixels * 0.76f
+        val startY = if (forward) dm.heightPixels * 0.80f else dm.heightPixels * 0.30f
+        val endY = if (forward) dm.heightPixels * 0.22f else dm.heightPixels * 0.82f
 
         val path = Path().apply {
             moveTo(cx, startY)
             lineTo(cx, endY)
         }
         val gesture = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(path, 0L, 320L))
+            .addStroke(GestureDescription.StrokeDescription(path, 0L, SWIPE_DURATION_MS))
             .build()
 
         val dispatched = dispatchGesture(

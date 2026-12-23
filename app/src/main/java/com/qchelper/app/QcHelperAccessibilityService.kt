@@ -25,24 +25,24 @@ class QcHelperAccessibilityService : AccessibilityService(), OverlayCallbacks {
     }
 
     companion object {
-        // Scan (dipertahankan karena sudah bekerja baik)
-        private const val SCAN_MAX_STEPS = 400
+        // Scan (tetap memakai batas aman untuk 300-400+ item)
+        private const val SCAN_MAX_STEPS = 450
         private const val SCAN_UNCHANGED_LIMIT = 5
         private const val SCAN_SETTLE_DELAY_MS = 750L
         private const val SCAN_SWIPE_DURATION_MS = 460L
 
-        // Pencarian item (Jump) adaptif untuk 300-400+ item
+        // Pencarian item (Jump) adaptif untuk 300-400+ item di Flutter ScrollView
         private const val JUMP_MAX_STEPS = 500
         private const val JUMP_MAX_TOTAL_ATTEMPTS = 900
         private const val JUMP_DEAD_END_LIMIT = 5
-        private const val JUMP_FAST_DISTANCE_THRESHOLD = 16
-        private const val JUMP_MEDIUM_AFTER_OVERSHOOT_DIST = 25
+        private const val JUMP_FAST_DISTANCE_THRESHOLD = 22
+        private const val JUMP_MEDIUM_AFTER_OVERSHOOT_DIST = 26
         private const val JUMP_MAX_OVERSHOOT_FLIPS = 4
 
-        private const val JUMP_FAST_SWIPE_MS = 240L
-        private const val JUMP_FAST_SETTLE_MS = 380L
+        private const val JUMP_FAST_SWIPE_MS = 280L
+        private const val JUMP_FAST_SETTLE_MS = 600L
         private const val JUMP_MEDIUM_SWIPE_MS = 420L
-        private const val JUMP_MEDIUM_DWELL_MS = 130L
+        private const val JUMP_MEDIUM_DWELL_MS = 120L
         private const val JUMP_MEDIUM_SETTLE_MS = 560L
         private const val JUMP_FINE_SWIPE_MS = 420L
         private const val JUMP_FINE_DWELL_MS = 140L
@@ -148,6 +148,42 @@ class QcHelperAccessibilityService : AccessibilityService(), OverlayCallbacks {
         return null
     }
 
+    /**
+     * Fingerprint yang kompatibel dengan aplikasi Flutter (membaca contentDescription & text)
+     * plus posisi vertikal kartu agar perubahan layar selalu terdeteksi.
+     */
+    private fun buildScreenFingerprint(root: AccessibilityNodeInfo): String {
+        val scope = ScreenParser.findScrollableNode(root) ?: root
+        val parts = ArrayList<String>(24)
+        val tmpRect = Rect()
+
+        fun walk(node: AccessibilityNodeInfo, depth: Int) {
+            if (depth > 12 || parts.size >= 40) return
+            val desc = node.contentDescription?.toString()?.trim()
+            val text = node.text?.toString()?.trim()
+            val label = when {
+                !desc.isNullOrEmpty() -> desc
+                !text.isNullOrEmpty() -> text
+                else -> null
+            }
+            if (label != null) {
+                if (label.contains("ID :")) {
+                    node.getBoundsInScreen(tmpRect)
+                    parts.add("${label.take(100)}@${tmpRect.top / 80}")
+                } else if (depth <= 2) {
+                    parts.add(label.take(80))
+                }
+            }
+            for (i in 0 until node.childCount) {
+                val child = node.getChild(i) ?: continue
+                walk(child, depth + 1)
+            }
+        }
+
+        walk(scope, 0)
+        return parts.joinToString("|")
+    }
+
     override fun onScanPageClicked() {
         val root = getTargetRoot()
         if (root == null) {
@@ -219,7 +255,7 @@ class QcHelperAccessibilityService : AccessibilityService(), OverlayCallbacks {
         captureCurrentScreen(root)
         refreshOverlayList()
 
-        val initialFp = ScreenParser.screenFingerprint(root)
+        val initialFp = buildScreenFingerprint(root)
         mainHandler.postDelayed({
             if (jobId != activeJobId) return@postDelayed
             runScanStep(
@@ -291,7 +327,7 @@ class QcHelperAccessibilityService : AccessibilityService(), OverlayCallbacks {
                 }
 
                 val newlyAdded = captureCurrentScreen(afterRoot)
-                val newFp = ScreenParser.screenFingerprint(afterRoot)
+                val newFp = buildScreenFingerprint(afterRoot)
 
                 if (newFp != lastFingerprint || newlyAdded > 0) {
                     runScanStep(
@@ -358,7 +394,7 @@ class QcHelperAccessibilityService : AccessibilityService(), OverlayCallbacks {
         overlay.setJobRunning(true, "Batal")
         toast("Mencari: ${item.productName}...")
 
-        val initialFp = ScreenParser.screenFingerprint(root)
+        val initialFp = buildScreenFingerprint(root)
         mainHandler.postDelayed({
             if (jobId != activeJobId) return@postDelayed
             runJumpStep(
@@ -579,7 +615,7 @@ class QcHelperAccessibilityService : AccessibilityService(), OverlayCallbacks {
                                     totalAttempts = totalAttempts + 1,
                                     unchangedCount = 0,
                                     nullRootRetries = 0,
-                                    lastFingerprint = settledRoot?.let { ScreenParser.screenFingerprint(it) } ?: lastFingerprint,
+                                    lastFingerprint = settledRoot?.let { buildScreenFingerprint(it) } ?: lastFingerprint,
                                     preferSwipe = true,
                                     forceFine = true
                                 )
@@ -591,7 +627,7 @@ class QcHelperAccessibilityService : AccessibilityService(), OverlayCallbacks {
                     return@postDelayed
                 }
 
-                val newFp = ScreenParser.screenFingerprint(afterRoot)
+                val newFp = buildScreenFingerprint(afterRoot)
                 if (newFp != lastFingerprint) {
                     runJumpStep(
                         jobId = jobId,
@@ -616,7 +652,6 @@ class QcHelperAccessibilityService : AccessibilityService(), OverlayCallbacks {
                             jobId = jobId,
                             target = target,
                             currentForward = nextForward,
-                            guidedMode = nextGuided,
                             overshootCount = nextOvershoots,
                             inRangeMissCount = nextInRangeMiss,
                             reversedOnce = reversedOnce,
@@ -652,7 +687,6 @@ class QcHelperAccessibilityService : AccessibilityService(), OverlayCallbacks {
         jobId: Int,
         target: QcItem,
         currentForward: Boolean,
-        guidedMode: Boolean,
         overshootCount: Int,
         inRangeMissCount: Int,
         reversedOnce: Boolean,
@@ -686,15 +720,17 @@ class QcHelperAccessibilityService : AccessibilityService(), OverlayCallbacks {
         }
     }
 
+    private fun splitTicketIds(raw: String?): List<String> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return raw.split(',', ';', ' ', '\n')
+            .map { it.trim() }
+            .filter { it.length >= 5 && it.all { ch -> ch.isDigit() } }
+    }
+
     private fun getVisibleOrderRange(root: AccessibilityNodeInfo): Pair<Int, Int>? {
         val indices = ScreenParser.extractVisibleCards(root).mapNotNull { card ->
-            val byKey = collectedItems[card.item.key]?.scanOrderIndex
-            if (byKey != null) {
-                byKey
-            } else {
-                val tid = card.item.ticketId?.trim().orEmpty()
-                if (tid.isNotEmpty()) ticketToOrderIndex[tid] else null
-            }
+            collectedItems[card.item.key]?.scanOrderIndex
+                ?: splitTicketIds(card.item.ticketId).firstNotNullOfOrNull { ticketToOrderIndex[it] }
         }
         val minIdx = indices.minOrNull() ?: return null
         val maxIdx = indices.maxOrNull() ?: return null
@@ -703,26 +739,29 @@ class QcHelperAccessibilityService : AccessibilityService(), OverlayCallbacks {
 
     private fun findMatchingBoundsOnScreen(root: AccessibilityNodeInfo, target: QcItem): Rect? {
         val visible = ScreenParser.extractVisibleCards(root)
-        val targetTicket = target.ticketId?.trim().orEmpty()
+        val targetTickets = splitTicketIds(target.ticketId)
 
         val byKey = visible.firstOrNull { it.item.key == target.key }
         if (byKey != null) return byKey.bounds
 
-        if (targetTicket.isNotEmpty()) {
-            val byTicket = visible.firstOrNull {
-                it.item.ticketId?.trim() == targetTicket
+        if (targetTickets.isNotEmpty()) {
+            val byTicket = visible.firstOrNull { card ->
+                val cardTickets = splitTicketIds(card.item.ticketId)
+                cardTickets.any { it in targetTickets }
             }
             if (byTicket != null) return byTicket.bounds
 
-            val byRawNode = findCardBoundsByTicketId(root, targetTicket)
+            val byRawNode = findCardBoundsByTicketIds(root, targetTickets)
             if (byRawNode != null) return byRawNode
         }
 
         val targetName = target.productName.trim()
         if (targetName.isNotEmpty()) {
             val byName = visible.firstOrNull { card ->
-                val cardTicket = card.item.ticketId?.trim().orEmpty()
-                val ticketCompatible = targetTicket.isEmpty() || cardTicket.isEmpty() || cardTicket == targetTicket
+                val cardTickets = splitTicketIds(card.item.ticketId)
+                val ticketCompatible = targetTickets.isEmpty() ||
+                    cardTickets.isEmpty() ||
+                    cardTickets.any { it in targetTickets }
                 ticketCompatible && card.item.productName.trim().equals(targetName, ignoreCase = true)
             }
             if (byName != null) return byName.bounds
@@ -731,50 +770,66 @@ class QcHelperAccessibilityService : AccessibilityService(), OverlayCallbacks {
         return null
     }
 
-    private fun findCardBoundsByTicketId(root: AccessibilityNodeInfo, ticketId: String): Rect? {
-        val matches = try {
-            root.findAccessibilityNodeInfosByText(ticketId)
-        } catch (_: Exception) {
-            null
-        } ?: return null
+    /**
+     * Pencarian langsung di pohon node Flutter berdasarkan contentDescription maupun text,
+     * karena findAccessibilityNodeInfosByText tidak selalu konsisten membaca desc multiline.
+     */
+    private fun findCardBoundsByTicketIds(root: AccessibilityNodeInfo, ticketIds: List<String>): Rect? {
+        val scope = ScreenParser.findScrollableNode(root) ?: root
+        val idRegexes = ticketIds.map { Regex("\\b${Regex.escape(it)}\\b") }
 
         val dm = resources.displayMetrics
         val minCardWidth = (dm.widthPixels * 0.6f).toInt()
-        val minCardHeight = (dm.heightPixels * 0.08f).toInt()
-        val maxCardHeight = (dm.heightPixels * 0.40f).toInt()
-        val minVisibleBottom = (dm.heightPixels * 0.08f).toInt()
-        val maxVisibleTop = (dm.heightPixels * 0.96f).toInt()
+        val minVisibleBottom = (dm.heightPixels * 0.10f).toInt()
+        val maxVisibleTop = (dm.heightPixels * 0.97f).toInt()
 
-        for (node in matches) {
-            val text = node.text?.toString().orEmpty()
+        var foundRect: Rect? = null
+
+        fun walk(node: AccessibilityNodeInfo, depth: Int) {
+            if (foundRect != null || depth > 14) return
             val desc = node.contentDescription?.toString().orEmpty()
-            if (!text.contains(ticketId) && !desc.contains(ticketId)) continue
+            val text = node.text?.toString().orEmpty()
+            val combined = if (desc.isNotEmpty() && text.isNotEmpty()) "$desc\n$text" else desc.ifEmpty { text }
 
-            val fallbackRect = Rect()
-            node.getBoundsInScreen(fallbackRect)
-
-            var current: AccessibilityNodeInfo? = node.parent
-            var depth = 0
-            while (current != null && depth < 5) {
-                val candidate = Rect()
-                current.getBoundsInScreen(candidate)
-                if (candidate.width() >= minCardWidth &&
-                    candidate.height() in minCardHeight..maxCardHeight &&
-                    candidate.bottom > minVisibleBottom && candidate.top < maxVisibleTop
+            if (combined.isNotEmpty() && idRegexes.any { it.containsMatchIn(combined) }) {
+                val r = Rect()
+                node.getBoundsInScreen(r)
+                if (r.width() >= minCardWidth && r.height() >= 80 &&
+                    r.bottom > minVisibleBottom && r.top < maxVisibleTop
                 ) {
-                    return candidate
+                    foundRect = r
+                    return
                 }
-                current = current.parent
-                depth++
+                var parent = node.parent
+                var pDepth = 0
+                while (parent != null && pDepth < 4) {
+                    val pr = Rect()
+                    parent.getBoundsInScreen(pr)
+                    if (pr.width() >= minCardWidth && pr.height() >= 80 &&
+                        pr.height() <= (dm.heightPixels * 0.40f).toInt() &&
+                        pr.bottom > minVisibleBottom && pr.top < maxVisibleTop
+                    ) {
+                        foundRect = pr
+                        return
+                    }
+                    parent = parent.parent
+                    pDepth++
+                }
+                if (!r.isEmpty && r.bottom > minVisibleBottom && r.top < maxVisibleTop) {
+                    foundRect = r
+                    return
+                }
             }
 
-            if (!fallbackRect.isEmpty &&
-                fallbackRect.bottom > minVisibleBottom && fallbackRect.top < maxVisibleTop
-            ) {
-                return fallbackRect
+            for (i in 0 until node.childCount) {
+                val child = node.getChild(i) ?: continue
+                walk(child, depth + 1)
+                if (foundRect != null) return
             }
         }
-        return null
+
+        walk(scope, 0)
+        return foundRect
     }
 
     private fun captureCurrentScreen(root: AccessibilityNodeInfo): Int {
@@ -786,12 +841,12 @@ class QcHelperAccessibilityService : AccessibilityService(), OverlayCallbacks {
             if (existing == null) {
                 val assignedOrder = nextScanOrder++
                 collectedItems[incoming.key] = incoming.copy(scanOrderIndex = assignedOrder)
-                incoming.ticketId?.trim()?.takeIf { it.isNotEmpty() }?.let { tid ->
+                for (tid in splitTicketIds(incoming.ticketId)) {
                     ticketToOrderIndex[tid] = assignedOrder
                 }
                 changed++
             } else {
-                incoming.ticketId?.trim()?.takeIf { it.isNotEmpty() }?.let { tid ->
+                for (tid in splitTicketIds(incoming.ticketId)) {
                     if (!ticketToOrderIndex.containsKey(tid)) {
                         ticketToOrderIndex[tid] = existing.scanOrderIndex
                     }
@@ -868,23 +923,23 @@ class QcHelperAccessibilityService : AccessibilityService(), OverlayCallbacks {
         val (startY, endY, durationMs, dwellMs) = when (mode) {
             JumpMode.FAST -> {
                 if (forward) {
-                    SwipeParams(dm.heightPixels * 0.84f, dm.heightPixels * 0.16f, JUMP_FAST_SWIPE_MS, 0L)
+                    SwipeParams(dm.heightPixels * 0.84f, dm.heightPixels * 0.18f, JUMP_FAST_SWIPE_MS, 0L)
                 } else {
-                    SwipeParams(dm.heightPixels * 0.28f, dm.heightPixels * 0.88f, JUMP_FAST_SWIPE_MS, 0L)
+                    SwipeParams(dm.heightPixels * 0.24f, dm.heightPixels * 0.86f, JUMP_FAST_SWIPE_MS, 0L)
                 }
             }
             JumpMode.MEDIUM -> {
                 if (forward) {
-                    SwipeParams(dm.heightPixels * 0.74f, dm.heightPixels * 0.30f, JUMP_MEDIUM_SWIPE_MS, JUMP_MEDIUM_DWELL_MS)
+                    SwipeParams(dm.heightPixels * 0.76f, dm.heightPixels * 0.28f, JUMP_MEDIUM_SWIPE_MS, JUMP_MEDIUM_DWELL_MS)
                 } else {
-                    SwipeParams(dm.heightPixels * 0.32f, dm.heightPixels * 0.76f, JUMP_MEDIUM_SWIPE_MS, JUMP_MEDIUM_DWELL_MS)
+                    SwipeParams(dm.heightPixels * 0.32f, dm.heightPixels * 0.78f, JUMP_MEDIUM_SWIPE_MS, JUMP_MEDIUM_DWELL_MS)
                 }
             }
             JumpMode.FINE -> {
                 if (forward) {
                     SwipeParams(dm.heightPixels * 0.68f, dm.heightPixels * 0.36f, JUMP_FINE_SWIPE_MS, JUMP_FINE_DWELL_MS)
                 } else {
-                    SwipeParams(dm.heightPixels * 0.36f, dm.heightPixels * 0.68f, JUMP_FINE_SWIPE_MS, JUMP_FINE_DWELL_MS)
+                    SwipeParams(dm.heightPixels * 0.38f, dm.heightPixels * 0.70f, JUMP_FINE_SWIPE_MS, JUMP_FINE_DWELL_MS)
                 }
             }
         }
@@ -935,7 +990,7 @@ class QcHelperAccessibilityService : AccessibilityService(), OverlayCallbacks {
                         try {
                             val holdPath = Path().apply {
                                 moveTo(cx, endY)
-                                lineTo(cx, endY)
+                                lineTo(cx, endY + 0.5f)
                             }
                             val holdStroke = moveStroke.continueStroke(holdPath, 0L, dwellMs, false)
                             val holdGesture = GestureDescription.Builder().addStroke(holdStroke).build()

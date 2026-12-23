@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">QC Rack Helper</string>
+    <string name="service_label">QC Rack Helper (Pembaca Layar)</string>
+    <string name="accessibility_service_desc">Membaca daftar kartu Quality Control di layar secara lokal (offline), mengurutkan kode rak setelah FFL (barang kosong di paling atas sesuai nama), dan menggulir ke kartu yang dipilih.</string>
+</resources>

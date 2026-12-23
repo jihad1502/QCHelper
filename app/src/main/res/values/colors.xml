@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="brand_green">#2E6B3E</color>
+    <color name="brand_green_dark">#1F4B2B</color>
+    <color name="brand_green_light">#E8F3EB</color>
+    <color name="surface_bg">#F5F7F5</color>
+    <color name="card_white">#FFFFFF</color>
+    <color name="text_primary">#1B241E</color>
+    <color name="text_secondary">#556358</color>
+    <color name="border_subtle">#D8E0DA</color>
+    <color name="badge_empty_bg">#FBE9E7</color>
+    <color name="badge_empty_text">#B71C1C</color>
+    <color name="badge_rack_bg">#E3F2E8</color>
+    <color name="badge_rack_text">#1B5E20</color>
+    <color name="status_active">#2E7D32</color>
+    <color name="status_inactive">#C62828</color>
+    <color name="highlight_stroke">#FF6F00</color>
+    <color name="highlight_fill">#33FFB300</color>
+</resources>
